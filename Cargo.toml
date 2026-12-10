@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-logs"
+version = "0.0.0"
+edition = "2021"
+description = "Log platform: per-Pod segments, shipper, sparse time+label index, retention (Phase 2)."
+publish = false
