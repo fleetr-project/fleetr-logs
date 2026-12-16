@@ -15,15 +15,31 @@ pub struct IndexEntry {
     pub summary: SegmentSummary,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct Query {
     /// Exact Pod name, if set.
     pub pod: Option<String>,
     /// Label subset: an entry matches only if it carries every pair.
     pub labels: BTreeMap<String, String>,
     /// Inclusive time window over record timestamps, milliseconds.
+    /// An inverted window (`from_ms > to_ms`) is empty and matches
+    /// nothing.
     pub from_ms: u64,
     pub to_ms: u64,
+}
+
+impl Default for Query {
+    /// No Pod/label filter and the whole time range, so
+    /// `Query { pod, ..Query::default() }` means "that Pod, any time"
+    /// rather than an empty window ending at 0.
+    fn default() -> Query {
+        Query {
+            pod: None,
+            labels: BTreeMap::new(),
+            from_ms: 0,
+            to_ms: u64::MAX,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -57,12 +73,15 @@ impl SparseIndex {
 
     /// Entries whose Pod/labels match and whose time range overlaps the
     /// query window. Overlap is inclusive on both ends: a segment whose
-    /// newest record is exactly `from_ms` may contain a match.
+    /// newest record is exactly `from_ms` may contain a match. An
+    /// inverted window (`from_ms > to_ms`) matches nothing, even a
+    /// segment spanning both bounds.
     pub fn query(&self, query: &Query) -> Vec<&IndexEntry> {
         self.entries
             .iter()
             .filter(|e| {
-                query.pod.as_deref().is_none_or(|pod| e.pod == pod)
+                query.from_ms <= query.to_ms
+                    && query.pod.as_deref().is_none_or(|pod| e.pod == pod)
                     && query.labels.iter().all(|(k, v)| e.labels.get(k) == Some(v))
                     && e.summary.min_ts_ms <= query.to_ms
                     && e.summary.max_ts_ms >= query.from_ms
@@ -135,6 +154,34 @@ mod tests {
         let q = Query {
             from_ms: 3001,
             to_ms: 4000,
+            ..Query::default()
+        };
+        assert!(ix.query(&q).is_empty());
+    }
+
+    #[test]
+    fn default_query_window_is_all_time() {
+        let ix = index();
+        // Pod-only query relying on the default window must match that
+        // Pod's segments at any timestamp, not an empty window at 0.
+        let q = Query {
+            pod: Some("web-0".into()),
+            ..Query::default()
+        };
+        let got: Vec<u64> = ix.query(&q).iter().map(|e| e.summary.base_seq).collect();
+        assert_eq!(got, vec![0, 10]);
+        // The fully default query matches everything.
+        assert_eq!(ix.query(&Query::default()).len(), 3);
+    }
+
+    #[test]
+    fn inverted_time_window_matches_nothing() {
+        let ix = index();
+        // db-0's segment [1000, 3000] spans both bounds of the inverted
+        // window [2500, 1500]; an empty window still matches nothing.
+        let q = Query {
+            from_ms: 2500,
+            to_ms: 1500,
             ..Query::default()
         };
         assert!(ix.query(&q).is_empty());

@@ -7,8 +7,12 @@
 //! sequence numbers. Rotation seals the active segment when the next
 //! record would exceed `segment_bytes`; retention drops the oldest
 //! sealed segments while the ring exceeds `total_bytes`, and
-//! [`Ring::prune_older_than`] drops sealed segments entirely older than
-//! an age bound. The active segment is never dropped, so a ring always
+//! [`Ring::prune_older_than`] drops the oldest sealed segments while
+//! they are entirely older than an age bound (prefix-only: it stops at
+//! the first segment that is not old enough, so a segment with old
+//! timestamps behind a newer one — non-monotonic capture times, e.g.
+//! a clock step — survives until the segments before it go). The
+//! active segment is never dropped, so a ring always
 //! accepts writes even when one segment alone exceeds the caps.
 //!
 //! A follow cursor is just the next sequence number a reader wants.
@@ -150,7 +154,11 @@ impl Ring {
     }
 
     /// Drop sealed segments whose newest record is older than
-    /// `cutoff_ms` (age retention). Returns how many were dropped.
+    /// `cutoff_ms` (age retention), oldest first. Prefix-only: pruning
+    /// stops at the first sealed segment that is not old enough, even
+    /// if a later segment is older (non-monotonic capture timestamps),
+    /// because dropping a middle segment would hole the sequence space
+    /// and break cursor semantics. Returns how many were dropped.
     pub fn prune_older_than(&mut self, cutoff_ms: u64) -> usize {
         let mut dropped = 0;
         while self.segments.len() > 1 && self.segments[0].newest_ts_ms < cutoff_ms {
@@ -335,5 +343,33 @@ mod tests {
         assert!(ring
             .read_from(Cursor(ring.oldest_available().unwrap()))
             .is_ok());
+    }
+
+    #[test]
+    fn age_pruning_is_prefix_only_under_non_monotonic_timestamps() {
+        let mut ring = Ring::new(
+            "web-0",
+            "app",
+            Caps {
+                segment_bytes: 128,
+                total_bytes: 1 << 20,
+            },
+        );
+        // Clock step backwards mid-stream: old segments sit behind a
+        // newer front segment.
+        for (seq, ts) in [9000, 9000, 9000, 9000, 1000, 1000, 1000, 1000, 9000, 9000]
+            .into_iter()
+            .enumerate()
+        {
+            ring.append(ts, Stream::Stdout, &payload(seq as u64))
+                .unwrap();
+        }
+        assert!(ring.segment_count() >= 3);
+        // Prefix-only: the front segment is not old enough, so nothing
+        // is dropped even though later sealed segments are.
+        assert_eq!(ring.prune_older_than(5000), 0);
+        let batch = ring.read_from(Cursor(0)).unwrap();
+        let seqs: Vec<u64> = batch.records.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (0..10).collect::<Vec<_>>());
     }
 }
