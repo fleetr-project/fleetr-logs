@@ -58,12 +58,20 @@ returned, and the missing sequence numbers make the gap visible to
 readers instead of silently renumbering.
 
 Migration: agent segments written before this format have raw-payload
-bodies. They are not valid v1 bodies (the first payload byte is not a
-version), so a v1 reader skips them as malformed. The agent child issue
-below switches the writer to v1; pre-existing node segments are
-short-lived ring data and are dropped by retention, not converted.
-That is a deliberate decision, recorded here so nobody builds a
-converter by accident.
+bodies. A v1 reader must never be fed pre-v1 segments: the framing and
+CRC are identical (the pre-v1 CRC over the raw payload equals the v1
+CRC over the body), so a pre-v1 payload whose bytes happen to form a
+valid v1 header (version 1, stream 0/1, in-bounds lengths, UTF-8
+names) parses as a v1 record with garbage identity instead of being
+skipped as malformed. Text output makes that unlikely, not
+impossible, so malformed-skip is not a migration guard. The guard is
+segregation at the writer switch: the agent child issue below, when it
+switches the writer to v1, must segregate or delete the pre-v1 segment
+directories (e.g. start v1 segments in a fresh directory) so no v1
+reader ever opens them. Pre-existing node segments are short-lived
+ring data and are dropped by retention, not converted. That is a
+deliberate decision, recorded here so nobody builds a converter by
+accident.
 
 ## Node ring: rotation and retention
 
@@ -76,9 +84,16 @@ cap). Retention, both tiers:
 
 - Size: while total bytes exceed `total_bytes`, drop the oldest
   sealed segment. The active segment is never dropped.
-- Age: drop sealed segments whose newest record is older than
-  `now - max_age`. Also never the active segment, so a quiet Pod's
-  last segment survives until it rotates or the Pod is deleted.
+- Age: drop the oldest sealed segments while their newest record is
+  older than `now - max_age` — oldest-first and prefix-only: pruning
+  stops at the first sealed segment that is not old enough, so with
+  non-monotonic capture timestamps (a clock step) an old segment
+  behind a newer one survives until the segments before it go.
+  Dropping a middle segment would hole the sequence space and break
+  cursor semantics, so per-segment age eviction is deliberately not
+  offered; the aggregator tier must not assume it either. Also never
+  the active segment, so a quiet Pod's last segment survives until it
+  rotates or the Pod is deleted.
 
 Defaults are a shell/config decision (agent child issue), not baked
 into the core. When the aggregator is unreachable, node retention is
@@ -167,10 +182,16 @@ criteria/Out of scope when filed.
 
 1. **fleetr-agent**: write v1 records (timestamp, stream, identity)
    via `fleetr-logs` encoding; keep rotation/retention/torn-tail
-   behaviour; persist `acked_seq` per stream. Depends on: this issue.
+   behaviour; persist `acked_seq` per stream; segregate or delete the
+   pre-v1 segment directories at the writer switch (fresh v1
+   directory) so no v1 reader ever opens pre-v1 segments (see
+   Migration above). Depends on: this issue.
 2. **fleetr-logs**: shipper/aggregator protocol core, sans-IO:
    batch/ack/gap state machines for both ends, duplicate and gap
-   handling, drop-oldest reporting. Depends on: this issue.
+   handling, drop-oldest reporting; add the `Ring` ingest API this
+   slice lacks (load-from-segment-bytes / append framed records by
+   seq, which also makes `Batch.skipped` reachable through the public
+   API). Depends on: this issue.
 3. **fleetr** (integration): aggregator process wiring — mTLS
    listener, per-stream rings on disk, index maintenance, size+age
    retention config. Depends on: 2.
