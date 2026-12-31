@@ -181,12 +181,17 @@ impl Ring {
     /// first if it would overflow a non-empty segment), advance
     /// `next_seq` past `seq`, and enforce size retention. Callers have
     /// already validated the frame; `seq` may jump ahead of the old
-    /// `next_seq`, leaving a visible gap (permanent-gap ingest).
+    /// `next_seq`, leaving a visible gap (permanent-gap ingest). A
+    /// jump starts a new segment, so every segment stays internally
+    /// contiguous and `base_seq + count` is always one past its last
+    /// held sequence — the invariant `read_from`, `framed_range`, and
+    /// `first_seq_at_or_after` rely on to skip whole segments.
     fn push_framed(&mut self, seq: u64, ts_ms: u64, framed: &[u8]) {
         let rotate = match self.segments.last() {
             Some(active) => {
                 !active.bytes.is_empty()
-                    && active.bytes.len() + framed.len() > self.caps.segment_bytes
+                    && (active.bytes.len() + framed.len() > self.caps.segment_bytes
+                        || seq != active.base_seq + active.count)
             }
             None => false,
         };
@@ -199,6 +204,9 @@ impl Ring {
             });
         }
         let active = self.segments.last_mut().unwrap();
+        if active.bytes.is_empty() {
+            active.base_seq = seq;
+        }
         active.bytes.extend_from_slice(framed);
         active.count += 1;
         active.newest_ts_ms = active.newest_ts_ms.max(ts_ms);
@@ -632,6 +640,49 @@ mod tests {
             Err(IngestError::Corrupt { .. })
         ));
         assert_eq!(fresh.next_seq(), 0);
+    }
+
+    #[test]
+    fn append_framed_gap_starts_new_segment_so_tail_stays_readable() {
+        // Ingest 0, 1, then jump over 2 (permanent gap) to 3, 4. The
+        // post-gap records must stay readable from a cursor at the
+        // tail: if they shared the first segment, its `base_seq +
+        // count` would claim to end at 4 and `read_from(Cursor(4))`
+        // would skip the segment holding seq 4.
+        let mut source = Ring::new("web-0", "app", BIG);
+        for i in 0..5 {
+            source
+                .append(1000 + i, Stream::Stdout, &payload(i))
+                .unwrap();
+        }
+        let range = source.framed_range(0, 10, 1 << 20).unwrap();
+        let spans = record::frames(&range.bytes).spans;
+        let mut dest = Ring::new("web-0", "app", BIG);
+        for index in [0, 1, 3, 4] {
+            let span = spans[index];
+            dest.append_framed(&range.bytes[span.pos..span.pos + span.len])
+                .unwrap();
+        }
+        let seqs_at = |cursor: u64| {
+            dest.read_from(Cursor(cursor))
+                .unwrap()
+                .records
+                .iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seqs_at(0), vec![0, 1, 3, 4]);
+        assert_eq!(seqs_at(3), vec![3, 4]);
+        assert_eq!(seqs_at(4), vec![4]);
+        assert_eq!(dest.read_from(Cursor(4)).unwrap().next, Cursor(5));
+        assert_eq!(seqs_at(5), Vec::<u64>::new());
+        assert_eq!(dest.first_seq_at_or_after(2), Some(3));
+        assert_eq!(dest.first_seq_at_or_after(4), Some(4));
+        assert_eq!(dest.first_seq_at_or_after(5), None);
+        let tail = dest.framed_range(4, 10, 1 << 20).unwrap();
+        assert_eq!((tail.base_seq, tail.count), (4, 1));
+        let after_gap = dest.framed_range(3, 10, 1 << 20).unwrap();
+        assert_eq!((after_gap.base_seq, after_gap.count), (3, 2));
     }
 
     #[test]
