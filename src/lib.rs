@@ -3,13 +3,22 @@
 //!
 //! This crate is the sans-IO core: the record format ([`record`]), the
 //! per-stream segment ring with rotation/retention/follow cursors
-//! ([`ring`]), and the sparse segment index ([`index`]). Files, sockets
-//! and clocks live in the shells (agent, aggregator, API) that drive it.
+//! ([`ring`]), the shipper/aggregator protocol state machines
+//! ([`ship`]), and the sparse segment index ([`index`]). Files,
+//! sockets and clocks live in the shells (agent, aggregator, API)
+//! that drive it.
 
 pub mod index;
 pub mod record;
 pub mod ring;
+pub mod ship;
 
 pub use index::{IndexEntry, Query, SparseIndex};
 pub use record::{decode, encode, Record, Stream};
-pub use ring::{Batch, Caps, Cursor, ReadError, Ring, SegmentSummary};
+pub use ring::{
+    Batch, Caps, Cursor, FramedRange, IngestError, LoadReport, ReadError, Ring, SegmentSummary,
+};
+pub use ship::{
+    Aggregator, DroppedRange, Response, ShipBatch, ShipMessage, Shipper, MAX_BATCH_BYTES,
+    MAX_BATCH_RECORDS,
+};

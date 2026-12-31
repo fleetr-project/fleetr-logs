@@ -9,7 +9,11 @@ log rotation and stream reconnect work.
 
 This document is the design from fleetr-logs#1. The first slice is
 implemented in this crate (`src/record.rs`, `src/ring.rs`,
-`src/index.rs`); the rest is sequenced under "Child issues" below.
+`src/index.rs`), as is the shipper/aggregator protocol core
+(`src/ship.rs`, fleetr-logs#3: batch/ack/gap state machines for both
+ends, duplicate and dropped-range handling, and the `Ring` ingest API
+— `append_framed` / `load_segment_bytes` / `framed_range`); the rest
+is sequenced under "Child issues" below.
 
 ## Current state
 
@@ -186,15 +190,12 @@ criteria/Out of scope when filed.
    pre-v1 segment directories at the writer switch (fresh v1
    directory) so no v1 reader ever opens pre-v1 segments (see
    Migration above). Depends on: this issue.
-2. **fleetr-logs**: shipper/aggregator protocol core, sans-IO:
-   batch/ack/gap state machines for both ends, duplicate and gap
-   handling, drop-oldest reporting; add the `Ring` ingest API this
-   slice lacks (load-from-segment-bytes / append framed records by
-   seq, which also makes `Batch.skipped` reachable through the public
-   API). Depends on: this issue.
+2. ~~**fleetr-logs**: shipper/aggregator protocol core~~ — done
+   (fleetr-logs#3, `src/ship.rs` plus the `Ring` ingest API).
 3. **fleetr** (integration): aggregator process wiring — mTLS
    listener, per-stream rings on disk, index maintenance, size+age
-   retention config. Depends on: 2.
+   retention config. Depends on: 2. **Next step** for the shipping
+   path: wire the `src/ship.rs` state machines to transport here.
 4. **fleetr-api**: log query/follow route over the aggregator
    (label+time query, cursor streaming, `CursorExpired` mapping).
    Depends on: 3.
