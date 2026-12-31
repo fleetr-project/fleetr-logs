@@ -162,6 +162,48 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     out
 }
 
+/// Byte span of one whole frame inside a buffer of framed records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSpan {
+    pub pos: usize,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Frames {
+    pub spans: Vec<FrameSpan>,
+    /// Bytes after the last whole frame that cannot be framed at all
+    /// (torn write, or an untrusted length). Same trust rule as
+    /// [`decode`]: framing stops there and never allocates from a
+    /// claimed length.
+    pub tail_bytes: usize,
+}
+
+/// Split a buffer of framed records into whole-frame spans without
+/// decoding bodies. A frame with a bad CRC or malformed body still
+/// gets a span (its length was plausible); [`decode`] on the span
+/// reports it as skipped.
+pub fn frames(bytes: &[u8]) -> Frames {
+    let mut out = Frames::default();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let rest = &bytes[pos..];
+        if rest.len() < FRAME_HEADER {
+            out.tail_bytes = rest.len();
+            break;
+        }
+        let body_len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+        if body_len > MAX_BODY_BYTES || rest.len() - FRAME_HEADER < body_len {
+            out.tail_bytes = rest.len();
+            break;
+        }
+        let len = FRAME_HEADER + body_len;
+        out.spans.push(FrameSpan { pos, len });
+        pos += len;
+    }
+    out
+}
+
 fn parse_body(body: &[u8]) -> Option<Record> {
     if body.len() < BODY_FIXED || body[0] != VERSION {
         return None;

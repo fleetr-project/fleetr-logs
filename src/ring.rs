@@ -69,6 +69,45 @@ pub struct Batch {
     pub next: Cursor,
 }
 
+/// Why a framed ingest ([`Ring::append_framed`] /
+/// [`Ring::load_segment_bytes`]) was refused. Nothing is stored when
+/// one of these is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestError {
+    /// The bytes are not exactly one whole frame (count found).
+    NotOneRecord(usize),
+    /// Bytes after the last whole frame (torn or untrusted length).
+    TailBytes(usize),
+    /// The single frame failed its CRC or body parse.
+    Corrupt { reason: crate::record::SkipReason },
+    /// A valid record naming a different (Pod, container) stream.
+    WrongStream { pod: String, container: String },
+    /// Sequence already ingested (repeat or out of order).
+    Duplicate { seq: u64, next_seq: u64 },
+    /// A loaded segment record whose sequence is not the one its
+    /// position in the segment implies.
+    SeqMismatch { expected: u64, found: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadReport {
+    pub records: usize,
+    /// Corrupt frames kept in the segment, reported again by reads.
+    pub skipped: usize,
+    /// Torn-tail bytes truncated instead of stored.
+    pub tail_bytes: usize,
+}
+
+/// Whole framed records exported verbatim from a ring
+/// ([`Ring::framed_range`]): `count` frames occupying sequences
+/// `base_seq..base_seq + count`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramedRange {
+    pub base_seq: u64,
+    pub bytes: Vec<u8>,
+    pub count: usize,
+}
+
 #[derive(Debug)]
 pub struct Ring {
     pod: String,
@@ -98,6 +137,18 @@ impl Ring {
         self.segments.first().map(|s| s.base_seq)
     }
 
+    /// First sequence at or after `from_seq` that this ring holds a
+    /// frame for, if any. Above `from_seq` means the sequences in
+    /// between are gone (retention or a permanent gap).
+    pub fn first_seq_at_or_after(&self, from_seq: u64) -> Option<u64> {
+        for segment in &self.segments {
+            if segment.base_seq + segment.count > from_seq {
+                return Some(segment.base_seq.max(from_seq));
+            }
+        }
+        None
+    }
+
     pub fn total_bytes(&self) -> usize {
         self.segments.iter().map(|s| s.bytes.len()).sum()
     }
@@ -122,6 +173,16 @@ impl Ring {
             payload: payload.to_vec(),
         };
         let framed = record::encode(&record)?;
+        self.push_framed(record.seq, ts_ms, &framed);
+        Ok(record.seq)
+    }
+
+    /// Place one whole framed record into the active segment (rotating
+    /// first if it would overflow a non-empty segment), advance
+    /// `next_seq` past `seq`, and enforce size retention. Callers have
+    /// already validated the frame; `seq` may jump ahead of the old
+    /// `next_seq`, leaving a visible gap (permanent-gap ingest).
+    fn push_framed(&mut self, seq: u64, ts_ms: u64, framed: &[u8]) {
         let rotate = match self.segments.last() {
             Some(active) => {
                 !active.bytes.is_empty()
@@ -131,19 +192,179 @@ impl Ring {
         };
         if rotate || self.segments.is_empty() {
             self.segments.push(Segment {
-                base_seq: self.next_seq,
+                base_seq: seq,
                 newest_ts_ms: ts_ms,
                 bytes: Vec::new(),
                 count: 0,
             });
         }
         let active = self.segments.last_mut().unwrap();
-        active.bytes.extend_from_slice(&framed);
+        active.bytes.extend_from_slice(framed);
         active.count += 1;
         active.newest_ts_ms = active.newest_ts_ms.max(ts_ms);
-        self.next_seq += 1;
+        self.next_seq = seq + 1;
         self.enforce_total();
-        Ok(record.seq)
+    }
+
+    pub fn pod(&self) -> &str {
+        &self.pod
+    }
+
+    pub fn container(&self) -> &str {
+        &self.container
+    }
+
+    /// Ingest one whole framed record verbatim (aggregator append of a
+    /// shipped record: no re-encoding, so the CRC survives the trip).
+    /// The record must decode cleanly, belong to this stream, and carry
+    /// `seq >= next_seq`; a jump ahead leaves a visible gap, a repeat
+    /// or out-of-order `seq` is rejected rather than stored twice.
+    /// Returns the ingested sequence number.
+    pub fn append_framed(&mut self, framed: &[u8]) -> Result<u64, IngestError> {
+        let decoded = record::decode(framed);
+        if decoded.tail_bytes > 0 {
+            return Err(IngestError::TailBytes(decoded.tail_bytes));
+        }
+        if let Some(skipped) = decoded.skipped.first() {
+            return Err(IngestError::Corrupt {
+                reason: skipped.reason,
+            });
+        }
+        let [record] = decoded.records.as_slice() else {
+            return Err(IngestError::NotOneRecord(decoded.records.len()));
+        };
+        if record.pod != self.pod || record.container != self.container {
+            return Err(IngestError::WrongStream {
+                pod: record.pod.clone(),
+                container: record.container.clone(),
+            });
+        }
+        if record.seq < self.next_seq {
+            return Err(IngestError::Duplicate {
+                seq: record.seq,
+                next_seq: self.next_seq,
+            });
+        }
+        let (seq, ts_ms) = (record.seq, record.ts_ms);
+        self.push_framed(seq, ts_ms, framed);
+        Ok(seq)
+    }
+
+    /// Load one segment's bytes verbatim (the shell reading a segment
+    /// file back, or an aggregator segment). Unlike
+    /// [`Ring::append_framed`], corrupt frames inside the segment are
+    /// kept, so [`Ring::read_from`] reports them in `Batch.skipped`
+    /// exactly as it would for corruption found on disk; a torn tail
+    /// is truncated and reported, never stored. Valid records must
+    /// belong to this stream and carry the sequence their position
+    /// implies (`base_seq` + frame index); a mismatch rejects the
+    /// whole segment and stores nothing. `base_seq` must not rewind
+    /// past already-ingested records. Size retention applies after
+    /// the load, as after any append.
+    pub fn load_segment_bytes(
+        &mut self,
+        base_seq: u64,
+        bytes: &[u8],
+    ) -> Result<LoadReport, IngestError> {
+        if base_seq < self.next_seq {
+            return Err(IngestError::Duplicate {
+                seq: base_seq,
+                next_seq: self.next_seq,
+            });
+        }
+        let frames = record::frames(bytes);
+        let stored_len = bytes.len() - frames.tail_bytes;
+        let mut newest_ts_ms = 0;
+        let mut records = 0;
+        let mut skipped = 0;
+        for (index, span) in frames.spans.iter().enumerate() {
+            let decoded = record::decode(&bytes[span.pos..span.pos + span.len]);
+            match decoded.records.as_slice() {
+                [record] => {
+                    if record.pod != self.pod || record.container != self.container {
+                        return Err(IngestError::WrongStream {
+                            pod: record.pod.clone(),
+                            container: record.container.clone(),
+                        });
+                    }
+                    let expected = base_seq + index as u64;
+                    if record.seq != expected {
+                        return Err(IngestError::SeqMismatch {
+                            expected,
+                            found: record.seq,
+                        });
+                    }
+                    newest_ts_ms = newest_ts_ms.max(record.ts_ms);
+                    records += 1;
+                }
+                _ => skipped += 1,
+            }
+        }
+        let count = frames.spans.len() as u64;
+        if count > 0 {
+            self.segments.push(Segment {
+                base_seq,
+                newest_ts_ms,
+                bytes: bytes[..stored_len].to_vec(),
+                count,
+            });
+            self.next_seq = base_seq + count;
+            self.enforce_total();
+        }
+        Ok(LoadReport {
+            records,
+            skipped,
+            tail_bytes: frames.tail_bytes,
+        })
+    }
+
+    /// Export whole framed records verbatim starting at `from_seq`, in
+    /// sequence order, stopping before either cap would be exceeded —
+    /// except that the first frame is always included, even if it
+    /// alone exceeds `max_bytes`, so a single large record can never
+    /// stall a shipper. Corrupt frames are exported as-is (the
+    /// receiver skips and reports them; their sequence is the position
+    /// they occupy). `from_seq` below retention is
+    /// [`ReadError::CursorExpired`], naming the oldest available
+    /// sequence so the caller can report the dropped range.
+    pub fn framed_range(
+        &self,
+        from_seq: u64,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<FramedRange, ReadError> {
+        if let Some(oldest) = self.oldest_available() {
+            if from_seq < oldest {
+                return Err(ReadError::CursorExpired {
+                    oldest_available: oldest,
+                });
+            }
+        }
+        let mut out = FramedRange {
+            base_seq: from_seq,
+            bytes: Vec::new(),
+            count: 0,
+        };
+        for segment in &self.segments {
+            if segment.base_seq + segment.count <= from_seq {
+                continue;
+            }
+            for (index, span) in record::frames(&segment.bytes).spans.iter().enumerate() {
+                if segment.base_seq + index as u64 != from_seq + out.count as u64 {
+                    continue;
+                }
+                if out.count >= max_records {
+                    return Ok(out);
+                }
+                if out.count > 0 && out.bytes.len() + span.len > max_bytes {
+                    return Ok(out);
+                }
+                out.bytes
+                    .extend_from_slice(&segment.bytes[span.pos..span.pos + span.len]);
+                out.count += 1;
+            }
+        }
+        Ok(out)
     }
 
     fn enforce_total(&mut self) {
@@ -371,5 +592,88 @@ mod tests {
         let batch = ring.read_from(Cursor(0)).unwrap();
         let seqs: Vec<u64> = batch.records.iter().map(|r| r.seq).collect();
         assert_eq!(seqs, (0..10).collect::<Vec<_>>());
+    }
+    #[test]
+    fn append_framed_ingests_verbatim_and_rejects_duplicates() {
+        let mut source = Ring::new("web-0", "app", BIG);
+        for i in 0..3 {
+            source
+                .append(1000 + i, Stream::Stdout, &payload(i))
+                .unwrap();
+        }
+        let range = source.framed_range(0, 10, 1 << 20).unwrap();
+        assert_eq!((range.base_seq, range.count), (0, 3));
+        let mut dest = Ring::new("web-0", "app", BIG);
+        for span in record::frames(&range.bytes).spans {
+            dest.append_framed(&range.bytes[span.pos..span.pos + span.len])
+                .unwrap();
+        }
+        let batch = dest.read_from(Cursor(0)).unwrap();
+        assert_eq!(
+            batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        // Re-ingesting an old frame is a duplicate, never stored twice.
+        let first = &range.bytes[..record::frames(&range.bytes).spans[0].len];
+        assert_eq!(
+            dest.append_framed(first),
+            Err(IngestError::Duplicate {
+                seq: 0,
+                next_seq: 3
+            })
+        );
+        // A corrupt frame is refused, not stored.
+        let mut corrupt = first.to_vec();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x40;
+        let mut fresh = Ring::new("web-0", "app", BIG);
+        assert!(matches!(
+            fresh.append_framed(&corrupt),
+            Err(IngestError::Corrupt { .. })
+        ));
+        assert_eq!(fresh.next_seq(), 0);
+    }
+
+    #[test]
+    fn load_segment_bytes_makes_skipped_reachable_and_truncates_tail() {
+        let mut source = Ring::new("web-0", "app", BIG);
+        for i in 0..3 {
+            source
+                .append(1000 + i, Stream::Stdout, &payload(i))
+                .unwrap();
+        }
+        let mut bytes = source.framed_range(0, 10, 1 << 20).unwrap().bytes;
+        // Corrupt the middle record on "disk", then a torn tail.
+        let spans = record::frames(&bytes).spans;
+        bytes[spans[1].pos + spans[1].len - 1] ^= 0x40;
+        bytes.extend_from_slice(b"torn");
+        let mut ring = Ring::new("web-0", "app", BIG);
+        let report = ring.load_segment_bytes(0, &bytes).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                records: 2,
+                skipped: 1,
+                tail_bytes: 4
+            }
+        );
+        let batch = ring.read_from(Cursor(0)).unwrap();
+        assert_eq!(
+            batch.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![0, 2],
+            "corrupt seq 1 is missing, not renumbered"
+        );
+        assert_eq!(batch.skipped.len(), 1);
+        assert_eq!(ring.next_seq(), 3);
+        // A segment whose records do not match its base is refused whole.
+        let mut other = Ring::new("web-0", "app", BIG);
+        assert_eq!(
+            other.load_segment_bytes(5, &source.framed_range(0, 10, 1 << 20).unwrap().bytes),
+            Err(IngestError::SeqMismatch {
+                expected: 5,
+                found: 0
+            })
+        );
+        assert_eq!(other.next_seq(), 0);
     }
 }
