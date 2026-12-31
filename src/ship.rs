@@ -546,6 +546,25 @@ mod tests {
         assert_eq!(skipped[0].pos, spans[2].pos);
         assert_eq!(seqs(&aggregator), vec![0, 1, 3, 4], "seq 2 visibly missing");
         assert_eq!(aggregator.permanent_gaps(), &[(2, 2)]);
+        // A follow reader resuming at/after the gap tail still sees
+        // the stored records past the gap (regression: post-gap
+        // records in the pre-gap segment made its `base_seq + count`
+        // end before seq 4, hiding it from Cursor(4)).
+        let seqs_at = |cursor: u64| {
+            aggregator
+                .read_from(Cursor(cursor))
+                .unwrap()
+                .records
+                .iter()
+                .map(|r| r.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seqs_at(3), vec![3, 4]);
+        assert_eq!(seqs_at(4), vec![4]);
+        assert_eq!(aggregator.read_from(Cursor(4)).unwrap().next, Cursor(5));
+        assert_eq!(aggregator.ring.first_seq_at_or_after(4), Some(4));
+        let tail = aggregator.ring.framed_range(4, 10, 1 << 20).unwrap();
+        assert_eq!((tail.base_seq, tail.count), (4, 1));
         shipper.on_response(&response);
         assert!(
             shipper.next_message(&ring).is_none(),
