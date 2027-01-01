@@ -205,6 +205,14 @@ pub enum RestoreError {
     /// A gap claims a sequence the ring holds a frame for. The first
     /// such sequence is named.
     StoredInGap { seq: u64 },
+    /// A sequence at or below the derived high-water mark is neither
+    /// stored nor inside a permanent gap: a segment file or a gap
+    /// range was lost, and resuming would ack that sequence as a
+    /// duplicate although it was never stored. The first such
+    /// sequence is named. Holes below the oldest stored segment
+    /// (or before the first gap, when nothing is stored) are
+    /// retention, not this error.
+    Unaccounted { seq: u64 },
 }
 
 /// Aggregator-side state for one stream: the stored ring, the
@@ -239,8 +247,16 @@ impl Aggregator {
     /// accepted without a spurious [`Response::Gap`]. Sequences below
     /// the oldest stored segment that no gap claims are retention
     /// holes (segments this tier already dropped), not a
-    /// contradiction. Adjacent gap ranges are merged into the
-    /// canonical form [`Aggregator::permanent_gaps`] reports.
+    /// contradiction; but from the oldest stored segment (or the
+    /// first gap, when nothing is stored) up to the high-water
+    /// mark, every sequence must be stored or inside a permanent
+    /// gap — an unaccounted hole there means a segment file or a
+    /// gap range was lost and is refused as
+    /// [`RestoreError::Unaccounted`], since a live aggregator
+    /// records every missing sequence at or below its high-water
+    /// mark and retention only drops a prefix. Adjacent gap ranges
+    /// are merged into the canonical form
+    /// [`Aggregator::permanent_gaps`] reports.
     ///
     /// A frame position the ring holds counts as stored even if the
     /// frame no longer decodes (disk corruption after ingest): a gap
@@ -293,6 +309,44 @@ impl Aggregator {
             .into_iter()
             .chain(permanent_gaps.last().map(|&(_, end)| end))
             .max();
+        // Every sequence from the oldest stored segment (or the
+        // first gap, when nothing is stored) up to the high-water
+        // mark must be accounted for as stored or a permanent gap.
+        // Stored ranges and gaps are each ascending and were just
+        // validated not to overlap each other, so one merged walk
+        // finds the first hole, if any.
+        if let (Some(start), Some(high_water)) = (
+            stored
+                .first()
+                .map(|&(base, _)| base)
+                .or_else(|| permanent_gaps.first().map(|&(from, _)| from)),
+            high_water,
+        ) {
+            let mut accounted: Vec<(u64, u64)> = stored
+                .iter()
+                .chain(permanent_gaps.iter())
+                .copied()
+                .collect();
+            accounted.sort_unstable();
+            let mut next = start;
+            let mut covered = false;
+            for (from, to) in accounted {
+                if to < next {
+                    continue;
+                }
+                if from > next {
+                    return Err(RestoreError::Unaccounted { seq: next });
+                }
+                if to >= high_water {
+                    covered = true;
+                    break;
+                }
+                next = next.max(to + 1);
+            }
+            if !covered && next <= high_water {
+                return Err(RestoreError::Unaccounted { seq: next });
+            }
+        }
         Ok(Aggregator {
             ring,
             high_water,
@@ -842,6 +896,37 @@ mod tests {
         let dropped_only =
             Aggregator::restore(Ring::new("web-0", "app", BIG), vec![(0, 3)]).unwrap();
         assert_eq!(dropped_only.high_water(), Some(3));
+    }
+
+    #[test]
+    fn restore_rejects_unaccounted_holes_below_high_water() {
+        let node = node_ring(10);
+        // Interior hole: stored {2,3,5,6}, gaps [(0,1)] — seq 4 is
+        // neither stored nor a permanent gap, yet high-water would
+        // be 6 and re-delivering seq 4 would ack as a duplicate.
+        let ring = persisted_ring(&node, &[(2, 2), (5, 2)]);
+        assert_eq!(
+            Aggregator::restore(ring, vec![(0, 1)]).unwrap_err(),
+            RestoreError::Unaccounted { seq: 4 }
+        );
+        // Trailing hole: stored {2,3}, gaps [(5,5)] — seq 4 is
+        // unaccounted below the gap-derived high-water of 5.
+        let ring = persisted_ring(&node, &[(2, 2)]);
+        assert_eq!(
+            Aggregator::restore(ring, vec![(5, 5)]).unwrap_err(),
+            RestoreError::Unaccounted { seq: 4 }
+        );
+        // Gaps alone with a hole between them are likewise refused;
+        // sequences before the first gap stay retention holes.
+        assert_eq!(
+            Aggregator::restore(Ring::new("web-0", "app", BIG), vec![(2, 3), (5, 5)]).unwrap_err(),
+            RestoreError::Unaccounted { seq: 4 }
+        );
+        // The same shapes with the hole recorded as a gap restore.
+        let ring = persisted_ring(&node, &[(2, 2), (5, 2)]);
+        assert!(Aggregator::restore(ring, vec![(0, 1), (4, 4)]).is_ok());
+        let ring = persisted_ring(&node, &[(2, 2)]);
+        assert!(Aggregator::restore(ring, vec![(4, 5)]).is_ok());
     }
 
     #[test]
