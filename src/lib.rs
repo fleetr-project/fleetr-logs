@@ -19,6 +19,6 @@ pub use ring::{
     Batch, Caps, Cursor, FramedRange, IngestError, LoadReport, ReadError, Ring, SegmentSummary,
 };
 pub use ship::{
-    Aggregator, DroppedRange, Response, ShipBatch, ShipMessage, Shipper, MAX_BATCH_BYTES,
-    MAX_BATCH_RECORDS,
+    decode_permanent_gaps, encode_permanent_gaps, Aggregator, DroppedRange, GapDecodeError,
+    GapEncodeError, Response, ShipBatch, ShipMessage, Shipper, MAX_BATCH_BYTES, MAX_BATCH_RECORDS,
 };

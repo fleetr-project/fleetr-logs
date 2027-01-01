@@ -215,6 +215,189 @@ pub enum RestoreError {
     Unaccounted { seq: u64 },
 }
 
+/// Magic prefix of the persisted permanent-gap encoding
+/// ([`encode_permanent_gaps`]).
+const GAP_MAGIC: &[u8; 4] = b"FLGP";
+const GAP_VERSION: u8 = 1;
+/// magic(4) + version(1) + count(4)
+const GAP_HEADER: usize = 9;
+/// One inclusive `(from, to)` range: two u64 LE values.
+const GAP_RANGE_BYTES: usize = 16;
+const GAP_CRC_BYTES: usize = 4;
+
+/// Why [`encode_permanent_gaps`] refused the ranges. Only the
+/// canonical form [`Aggregator::permanent_gaps`] reports is
+/// encodable, so a persisted file can never carry a shape
+/// [`Aggregator::restore`] would have to merge or refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GapEncodeError {
+    /// A range with `from > to`, or ending at `u64::MAX` (no
+    /// sequence could ever follow it).
+    InvalidRange { from: u64, to: u64 },
+    /// Ranges must be ascending, non-overlapping and non-adjacent
+    /// (adjacent ranges are one range in canonical form); `gap`
+    /// starts at or before `previous`'s end plus one.
+    NotCanonical {
+        previous: (u64, u64),
+        gap: (u64, u64),
+    },
+    /// More ranges than the u32 count field holds.
+    TooManyRanges { count: usize },
+}
+
+/// Why [`decode_permanent_gaps`] refused the persisted bytes. No
+/// ranges are returned; the shell must repair or discard the file
+/// rather than restore from a torn or corrupt gap set (a wrong gap
+/// set would ack sequences as duplicates that were never stored).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GapDecodeError {
+    /// Shorter than the fixed header plus CRC: a torn write.
+    TooShort { len: usize },
+    /// The magic prefix does not match.
+    BadMagic,
+    /// A format version this reader does not understand.
+    UnsupportedVersion { version: u8 },
+    /// The count field claims more ranges than the bytes hold
+    /// (torn write, or a corrupt/oversized count). `expected` is
+    /// the total length the count implies.
+    Truncated { expected: u64, actual: usize },
+    /// Bytes past the end the count implies.
+    TrailingBytes { extra: usize },
+    /// The CRC over the payload does not match the stored CRC.
+    CrcMismatch { stored: u32, computed: u32 },
+    /// A range with `from > to`, or ending at `u64::MAX`.
+    InvalidRange { from: u64, to: u64 },
+    /// Ranges are not ascending, non-overlapping and non-adjacent;
+    /// `gap` starts at or before `previous`'s end plus one.
+    NotCanonical {
+        previous: (u64, u64),
+        gap: (u64, u64),
+    },
+}
+
+/// The canonical-form check shared by encode and decode, before
+/// each side maps it to its own error type.
+enum NotCanonical {
+    InvalidRange {
+        from: u64,
+        to: u64,
+    },
+    NotCanonical {
+        previous: (u64, u64),
+        gap: (u64, u64),
+    },
+}
+
+fn check_canonical(gaps: &[(u64, u64)]) -> Result<(), NotCanonical> {
+    let mut previous: Option<(u64, u64)> = None;
+    for &(from, to) in gaps {
+        if from > to || to == u64::MAX {
+            return Err(NotCanonical::InvalidRange { from, to });
+        }
+        if let Some(previous) = previous {
+            // `previous.1 != u64::MAX` was checked when it was read,
+            // so `previous.1 + 1` cannot overflow. Adjacent ranges
+            // (`from == previous.1 + 1`) are refused along with
+            // overlapping and out-of-order ones.
+            if from <= previous.1 + 1 {
+                return Err(NotCanonical::NotCanonical {
+                    previous,
+                    gap: (from, to),
+                });
+            }
+        }
+        previous = Some((from, to));
+    }
+    Ok(())
+}
+
+/// Encode permanent-gap ranges for persistence alongside the ring
+/// segments, in the checked form [`Aggregator::restore`] requires
+/// the shell to keep: `[magic "FLGP"][version: u8][count: u32 LE]`
+/// then `count` inclusive `(from, to)` u64 LE pairs, then a CRC-32
+/// (the record framing's [`record::crc32`]) over everything before
+/// it. Only canonical ranges encode — ascending, non-overlapping,
+/// non-adjacent, `from <= to`, `to != u64::MAX` — which is exactly
+/// the form [`Aggregator::permanent_gaps`] reports.
+pub fn encode_permanent_gaps(gaps: &[(u64, u64)]) -> Result<Vec<u8>, GapEncodeError> {
+    check_canonical(gaps).map_err(|err| match err {
+        NotCanonical::InvalidRange { from, to } => GapEncodeError::InvalidRange { from, to },
+        NotCanonical::NotCanonical { previous, gap } => {
+            GapEncodeError::NotCanonical { previous, gap }
+        }
+    })?;
+    let count = u32::try_from(gaps.len())
+        .map_err(|_| GapEncodeError::TooManyRanges { count: gaps.len() })?;
+    let mut out = Vec::with_capacity(GAP_HEADER + gaps.len() * GAP_RANGE_BYTES + GAP_CRC_BYTES);
+    out.extend_from_slice(GAP_MAGIC);
+    out.push(GAP_VERSION);
+    out.extend_from_slice(&count.to_le_bytes());
+    for &(from, to) in gaps {
+        out.extend_from_slice(&from.to_le_bytes());
+        out.extend_from_slice(&to.to_le_bytes());
+    }
+    let crc = record::crc32(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+/// Decode bytes written by [`encode_permanent_gaps`] back into the
+/// gap ranges to pass to [`Aggregator::restore`]. Torn, corrupt,
+/// oversized-count and non-canonical input is refused with a typed
+/// error and no partial result; the count is checked against the
+/// actual byte length before anything is allocated from it, so a
+/// corrupt count cannot size an allocation.
+pub fn decode_permanent_gaps(bytes: &[u8]) -> Result<Vec<(u64, u64)>, GapDecodeError> {
+    if bytes.len() < GAP_HEADER + GAP_CRC_BYTES {
+        return Err(GapDecodeError::TooShort { len: bytes.len() });
+    }
+    if &bytes[..4] != GAP_MAGIC {
+        return Err(GapDecodeError::BadMagic);
+    }
+    let version = bytes[4];
+    if version != GAP_VERSION {
+        return Err(GapDecodeError::UnsupportedVersion { version });
+    }
+    let count = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
+    // Length the count implies, in u64 so a maximal count cannot
+    // overflow the check itself.
+    let expected = (GAP_HEADER + GAP_CRC_BYTES) as u64 + count as u64 * GAP_RANGE_BYTES as u64;
+    if (bytes.len() as u64) < expected {
+        return Err(GapDecodeError::Truncated {
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    if (bytes.len() as u64) > expected {
+        return Err(GapDecodeError::TrailingBytes {
+            extra: bytes.len() - expected as usize,
+        });
+    }
+    let (payload, crc_bytes) = bytes.split_at(bytes.len() - GAP_CRC_BYTES);
+    let stored = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+    let computed = record::crc32(payload);
+    if stored != computed {
+        return Err(GapDecodeError::CrcMismatch { stored, computed });
+    }
+    // The count now provably matches the byte length, so sizing
+    // the Vec from it allocates in proportion to input already in
+    // memory, never from an unchecked claim.
+    let mut gaps = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let at = GAP_HEADER + index * GAP_RANGE_BYTES;
+        let from = u64::from_le_bytes(payload[at..at + 8].try_into().unwrap());
+        let to = u64::from_le_bytes(payload[at + 8..at + GAP_RANGE_BYTES].try_into().unwrap());
+        gaps.push((from, to));
+    }
+    check_canonical(&gaps).map_err(|err| match err {
+        NotCanonical::InvalidRange { from, to } => GapDecodeError::InvalidRange { from, to },
+        NotCanonical::NotCanonical { previous, gap } => {
+            GapDecodeError::NotCanonical { previous, gap }
+        }
+    })?;
+    Ok(gaps)
+}
+
 /// Aggregator-side state for one stream: the stored ring, the
 /// high-water mark, and the permanent gaps (dropped ranges and
 /// corrupt records) inside it.
@@ -237,9 +420,11 @@ impl Aggregator {
     /// Restore after a restart from the persisted per-stream ring
     /// (segments loaded back with [`Ring::load_segment_bytes`]) and
     /// the persisted permanent-gap ranges ([`Aggregator::permanent_gaps`]
-    /// as last reported; the shell must persist those ranges alongside
-    /// the segments, since the ring alone cannot distinguish a
-    /// permanent gap from a sequence that has not arrived yet).
+    /// as last reported, persisted with [`encode_permanent_gaps`] and
+    /// read back with [`decode_permanent_gaps`]; the shell must
+    /// persist those ranges alongside the segments, since the ring
+    /// alone cannot distinguish a permanent gap from a sequence
+    /// that has not arrived yet).
     ///
     /// The high-water mark is derived, not persisted: the newest
     /// stored sequence or the last gap end, whichever is higher, so
@@ -927,6 +1112,238 @@ mod tests {
         assert!(Aggregator::restore(ring, vec![(0, 1), (4, 4)]).is_ok());
         let ring = persisted_ring(&node, &[(2, 2)]);
         assert!(Aggregator::restore(ring, vec![(4, 5)]).is_ok());
+    }
+
+    /// Hand-build gap bytes with a correct CRC but without the
+    /// canonical check, to prove decode refuses non-canonical
+    /// payloads on their merits and not only via the CRC.
+    fn raw_gap_bytes(gaps: &[(u64, u64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(GAP_MAGIC);
+        out.push(GAP_VERSION);
+        out.extend_from_slice(&(gaps.len() as u32).to_le_bytes());
+        for &(from, to) in gaps {
+            out.extend_from_slice(&from.to_le_bytes());
+            out.extend_from_slice(&to.to_le_bytes());
+        }
+        let crc = record::crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn permanent_gap_codec_round_trips_empty_and_multi_range() {
+        for gaps in [
+            Vec::new(),
+            vec![(0, 0)],
+            vec![(0, 1), (4, 4), (7, 9), (u64::MAX - 1, u64::MAX - 1)],
+        ] {
+            let bytes = encode_permanent_gaps(&gaps).unwrap();
+            assert_eq!(
+                bytes.len(),
+                GAP_HEADER + gaps.len() * GAP_RANGE_BYTES + GAP_CRC_BYTES
+            );
+            assert_eq!(decode_permanent_gaps(&bytes).unwrap(), gaps);
+        }
+        // One stored sequence between ranges is the tightest
+        // canonical spacing; it must not be read as adjacency.
+        let tight = vec![(0, 1), (3, 3)];
+        assert_eq!(
+            decode_permanent_gaps(&encode_permanent_gaps(&tight).unwrap()).unwrap(),
+            tight
+        );
+    }
+
+    #[test]
+    fn permanent_gap_codec_rejects_non_canonical_on_both_sides() {
+        type Case = (Vec<(u64, u64)>, GapEncodeError, GapDecodeError);
+        let cases: Vec<Case> = vec![
+            // Overlapping.
+            (
+                vec![(0, 5), (5, 9)],
+                GapEncodeError::NotCanonical {
+                    previous: (0, 5),
+                    gap: (5, 9),
+                },
+                GapDecodeError::NotCanonical {
+                    previous: (0, 5),
+                    gap: (5, 9),
+                },
+            ),
+            // Adjacent: one range in canonical form, never two.
+            (
+                vec![(0, 1), (2, 2)],
+                GapEncodeError::NotCanonical {
+                    previous: (0, 1),
+                    gap: (2, 2),
+                },
+                GapDecodeError::NotCanonical {
+                    previous: (0, 1),
+                    gap: (2, 2),
+                },
+            ),
+            // Out of order.
+            (
+                vec![(5, 5), (4, 4)],
+                GapEncodeError::NotCanonical {
+                    previous: (5, 5),
+                    gap: (4, 4),
+                },
+                GapDecodeError::NotCanonical {
+                    previous: (5, 5),
+                    gap: (4, 4),
+                },
+            ),
+            // Reversed range.
+            (
+                vec![(5, 4)],
+                GapEncodeError::InvalidRange { from: 5, to: 4 },
+                GapDecodeError::InvalidRange { from: 5, to: 4 },
+            ),
+            // Ending at u64::MAX leaves no sequence after it.
+            (
+                vec![(5, u64::MAX)],
+                GapEncodeError::InvalidRange {
+                    from: 5,
+                    to: u64::MAX,
+                },
+                GapDecodeError::InvalidRange {
+                    from: 5,
+                    to: u64::MAX,
+                },
+            ),
+        ];
+        for (gaps, encode_err, decode_err) in cases {
+            assert_eq!(encode_permanent_gaps(&gaps), Err(encode_err));
+            assert_eq!(
+                decode_permanent_gaps(&raw_gap_bytes(&gaps)),
+                Err(decode_err)
+            );
+        }
+    }
+
+    #[test]
+    fn permanent_gap_decode_rejects_torn_corrupt_and_oversized_input() {
+        let gaps = vec![(0, 1), (4, 4)];
+        let bytes = encode_permanent_gaps(&gaps).unwrap();
+        // Every proper prefix is a torn write and is refused.
+        for len in 0..bytes.len() {
+            assert!(
+                decode_permanent_gaps(&bytes[..len]).is_err(),
+                "prefix of {len} bytes must be refused"
+            );
+        }
+        assert_eq!(
+            decode_permanent_gaps(&bytes[..GAP_HEADER]),
+            Err(GapDecodeError::TooShort { len: GAP_HEADER })
+        );
+        // One trailing byte past the count's implied end.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_permanent_gaps(&trailing),
+            Err(GapDecodeError::TrailingBytes { extra: 1 })
+        );
+        // A bit flip inside a range fails the CRC; so does a flip
+        // in the stored CRC itself.
+        let mut flipped = bytes.clone();
+        flipped[GAP_HEADER] ^= 0x01;
+        assert!(matches!(
+            decode_permanent_gaps(&flipped),
+            Err(GapDecodeError::CrcMismatch { .. })
+        ));
+        let mut flipped_crc = bytes.clone();
+        *flipped_crc.last_mut().unwrap() ^= 0x01;
+        assert!(matches!(
+            decode_permanent_gaps(&flipped_crc),
+            Err(GapDecodeError::CrcMismatch { .. })
+        ));
+        // No single-byte corruption anywhere — magic, version,
+        // count, ranges or CRC — decodes to some other gap set.
+        for pos in 0..bytes.len() {
+            for mask in [0x01u8, 0x80] {
+                let mut corrupt = bytes.clone();
+                corrupt[pos] ^= mask;
+                assert!(
+                    decode_permanent_gaps(&corrupt).is_err(),
+                    "flip at byte {pos} with mask {mask:#04x} must be refused"
+                );
+            }
+        }
+        // Bad magic, and an unknown version even with a repaired
+        // CRC (the version gate is not the CRC in disguise).
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            decode_permanent_gaps(&bad_magic),
+            Err(GapDecodeError::BadMagic)
+        );
+        let mut future = bytes.clone();
+        future[4] = GAP_VERSION + 1;
+        let crc = record::crc32(&future[..future.len() - GAP_CRC_BYTES]);
+        let crc_at = future.len() - GAP_CRC_BYTES;
+        future[crc_at..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            decode_permanent_gaps(&future),
+            Err(GapDecodeError::UnsupportedVersion {
+                version: GAP_VERSION + 1
+            })
+        );
+        // An oversized count is refused from the length check,
+        // before any allocation is sized by it.
+        let mut oversized = encode_permanent_gaps(&[]).unwrap();
+        oversized[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_permanent_gaps(&oversized),
+            Err(GapDecodeError::Truncated {
+                expected: (GAP_HEADER + GAP_CRC_BYTES) as u64
+                    + u32::MAX as u64 * GAP_RANGE_BYTES as u64,
+                actual: GAP_HEADER + GAP_CRC_BYTES,
+            })
+        );
+        // A count smaller than the payload is trailing bytes, not
+        // a silently shortened gap set.
+        let mut undercounted = bytes.clone();
+        undercounted[5..9].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            decode_permanent_gaps(&undercounted),
+            Err(GapDecodeError::TrailingBytes {
+                extra: GAP_RANGE_BYTES
+            })
+        );
+    }
+
+    #[test]
+    fn decoded_gaps_restore_aggregator_and_reshipped_batch_dedupes() {
+        // Persisted state as in the restore test: stored {2,3,5,6},
+        // gaps (0,1), (4,4), (7,7) — but the gaps arrive through
+        // the codec, as the shell would read them back.
+        let node = node_ring(10);
+        let gaps = vec![(0, 1), (4, 4), (7, 7)];
+        let decoded = decode_permanent_gaps(&encode_permanent_gaps(&gaps).unwrap()).unwrap();
+        assert_eq!(decoded, gaps);
+        let ring = persisted_ring(&node, &[(2, 2), (5, 2)]);
+        let mut aggregator = Aggregator::restore(ring, decoded).unwrap();
+        assert_eq!(aggregator.high_water(), Some(7));
+        assert_eq!(aggregator.permanent_gaps(), gaps.as_slice());
+        // Re-shipping an already-accounted batch acks every
+        // sequence as a duplicate, gap sequences included.
+        let reshipped = aggregator.receive_batch(&batch_from(&node, 2, 5));
+        assert!(matches!(
+            reshipped,
+            Response::Ack {
+                high_water: Some(7),
+                stored: 0,
+                duplicates: 5,
+                ..
+            }
+        ));
+        // And the gaps re-encode to the identical bytes, so a
+        // restart cycle is a fixed point.
+        assert_eq!(
+            encode_permanent_gaps(aggregator.permanent_gaps()).unwrap(),
+            encode_permanent_gaps(&gaps).unwrap()
+        );
     }
 
     #[test]

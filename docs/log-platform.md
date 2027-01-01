@@ -126,10 +126,13 @@ match streams that node is assigned, checked by the aggregator).
   `acked_seq + 1`; duplicates are harmless by the rule above.
 - Aggregator restart recovery: the shell persists, per stream, the
   segment files and the permanent-gap ranges
-  (`Aggregator::permanent_gaps`). The ring alone cannot distinguish
-  a permanent gap from a sequence that has not arrived yet, so the
-  gap ranges are not derivable from the segments and must be stored
-  alongside them (and updated whenever an ack first reports a new
+  (`Aggregator::permanent_gaps`, in the checked versioned encoding
+  `encode_permanent_gaps` / `decode_permanent_gaps`: magic, version,
+  count, ranges, CRC; torn, corrupt or non-canonical bytes are a
+  typed error, never a partial gap set). The ring alone cannot
+  distinguish a permanent gap from a sequence that has not arrived
+  yet, so the gap ranges are not derivable from the segments and
+  must be stored alongside them (and updated whenever an ack first reports a new
   gap, before that ack is sent). On restart the shell reloads the
   segments into a `Ring` and calls `Aggregator::restore`, which
   derives the high-water mark (newest stored sequence or last gap
