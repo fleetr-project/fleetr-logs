@@ -186,6 +186,27 @@ impl Shipper {
     }
 }
 
+/// Why [`Aggregator::restore`] refused the persisted state. No
+/// aggregator is produced; the shell must repair or discard the
+/// persisted state rather than resume from a contradiction (resuming
+/// would ack sequences as duplicates that were never stored, or
+/// re-store sequences already accounted for).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreError {
+    /// A gap range with `from > to`, or ending at `u64::MAX` (no
+    /// sequence could ever follow it).
+    InvalidRange { from: u64, to: u64 },
+    /// Gaps must be in ascending order and must not overlap each
+    /// other; `gap` starts at or before the previous gap's end.
+    GapsNotOrdered {
+        previous: (u64, u64),
+        gap: (u64, u64),
+    },
+    /// A gap claims a sequence the ring holds a frame for. The first
+    /// such sequence is named.
+    StoredInGap { seq: u64 },
+}
+
 /// Aggregator-side state for one stream: the stored ring, the
 /// high-water mark, and the permanent gaps (dropped ranges and
 /// corrupt records) inside it.
@@ -203,6 +224,80 @@ impl Aggregator {
             high_water: None,
             permanent_gaps: Vec::new(),
         }
+    }
+
+    /// Restore after a restart from the persisted per-stream ring
+    /// (segments loaded back with [`Ring::load_segment_bytes`]) and
+    /// the persisted permanent-gap ranges ([`Aggregator::permanent_gaps`]
+    /// as last reported; the shell must persist those ranges alongside
+    /// the segments, since the ring alone cannot distinguish a
+    /// permanent gap from a sequence that has not arrived yet).
+    ///
+    /// The high-water mark is derived, not persisted: the newest
+    /// stored sequence or the last gap end, whichever is higher, so
+    /// re-shipped batches ack as duplicates and the next new batch is
+    /// accepted without a spurious [`Response::Gap`]. Sequences below
+    /// the oldest stored segment that no gap claims are retention
+    /// holes (segments this tier already dropped), not a
+    /// contradiction. Adjacent gap ranges are merged into the
+    /// canonical form [`Aggregator::permanent_gaps`] reports.
+    ///
+    /// A frame position the ring holds counts as stored even if the
+    /// frame no longer decodes (disk corruption after ingest): a gap
+    /// claiming that sequence is [`RestoreError::StoredInGap`], and
+    /// the shell decides whether to truncate the segment or drop the
+    /// gap claim.
+    pub fn restore(ring: Ring, gaps: Vec<(u64, u64)>) -> Result<Aggregator, RestoreError> {
+        // Stored sequence ranges, ascending and non-overlapping by
+        // the ring's segment invariant.
+        let stored: Vec<(u64, u64)> = ring
+            .segment_summaries()
+            .iter()
+            .filter(|s| s.count > 0)
+            .map(|s| (s.base_seq, s.base_seq + s.count - 1))
+            .collect();
+        let mut permanent_gaps: Vec<(u64, u64)> = Vec::with_capacity(gaps.len());
+        let mut previous: Option<(u64, u64)> = None;
+        let mut stored_idx = 0;
+        for gap in gaps {
+            if gap.0 > gap.1 || gap.1 == u64::MAX {
+                return Err(RestoreError::InvalidRange {
+                    from: gap.0,
+                    to: gap.1,
+                });
+            }
+            if let Some(previous) = previous {
+                if gap.0 <= previous.1 {
+                    return Err(RestoreError::GapsNotOrdered { previous, gap });
+                }
+            }
+            while stored_idx < stored.len() && stored[stored_idx].1 < gap.0 {
+                stored_idx += 1;
+            }
+            if let Some(&(from, _)) = stored.get(stored_idx) {
+                if from <= gap.1 {
+                    return Err(RestoreError::StoredInGap {
+                        seq: from.max(gap.0),
+                    });
+                }
+            }
+            previous = Some(gap);
+            match permanent_gaps.last_mut() {
+                Some(last) if gap.0 == last.1 + 1 => last.1 = gap.1,
+                _ => permanent_gaps.push(gap),
+            }
+        }
+        let high_water = stored
+            .last()
+            .map(|&(_, newest)| newest)
+            .into_iter()
+            .chain(permanent_gaps.last().map(|&(_, end)| end))
+            .max();
+        Ok(Aggregator {
+            ring,
+            high_water,
+            permanent_gaps,
+        })
     }
 
     pub fn high_water(&self) -> Option<u64> {
@@ -602,6 +697,151 @@ mod tests {
         };
         assert_eq!(batch.count, 1);
         assert!(batch.bytes.len() > MAX_BATCH_BYTES);
+    }
+
+    /// A ring as the shell would reload it from persisted segments:
+    /// contiguous stored runs loaded verbatim, gaps between them.
+    fn persisted_ring(node: &Ring, runs: &[(u64, usize)]) -> Ring {
+        let mut ring = Ring::new("web-0", "app", BIG);
+        for &(base, count) in runs {
+            let range = node.framed_range(base, count, MAX_BATCH_BYTES).unwrap();
+            assert_eq!(range.count, count);
+            ring.load_segment_bytes(base, &range.bytes).unwrap();
+        }
+        ring
+    }
+
+    fn batch_from(node: &Ring, base: u64, count: usize) -> ShipBatch {
+        let range = node.framed_range(base, count, MAX_BATCH_BYTES).unwrap();
+        ShipBatch {
+            pod: "web-0".into(),
+            container: "app".into(),
+            base_seq: range.base_seq,
+            count: range.count,
+            bytes: range.bytes,
+        }
+    }
+
+    #[test]
+    fn restore_resumes_high_water_and_gaps_so_redelivery_dedupes() {
+        // Persisted state: stored {2,3,5,6}, permanent gaps
+        // (0,1) dropped, (4,4) corrupt, (7,7) dropped at the tail.
+        // The trailing gap end (7) is above the newest stored seq
+        // (6), so a high-water derived from stored records alone
+        // would answer the next batch with a spurious Gap.
+        let node = node_ring(10);
+        let ring = persisted_ring(&node, &[(2, 2), (5, 2)]);
+        let mut aggregator = Aggregator::restore(ring, vec![(0, 1), (4, 4), (7, 7)]).unwrap();
+        assert_eq!(aggregator.high_water(), Some(7));
+        assert_eq!(aggregator.permanent_gaps(), &[(0, 1), (4, 4), (7, 7)]);
+        // Re-delivering an already-stored batch acks as duplicates.
+        let redelivered = aggregator.receive_batch(&batch_from(&node, 2, 5));
+        assert!(matches!(
+            redelivered,
+            Response::Ack {
+                high_water: Some(7),
+                stored: 0,
+                duplicates: 5,
+                ..
+            }
+        ));
+        // Re-reporting a restored dropped range changes nothing.
+        let dropped = DroppedRange {
+            pod: "web-0".into(),
+            container: "app".into(),
+            from_seq: 0,
+            to_seq: 1,
+        };
+        assert!(matches!(
+            aggregator.report_dropped(&dropped),
+            Response::Ack {
+                high_water: Some(7),
+                ..
+            }
+        ));
+        assert_eq!(aggregator.permanent_gaps(), &[(0, 1), (4, 4), (7, 7)]);
+        // The next new batch lands without a Gap response, and a
+        // batch skipping past it is still refused with the base.
+        assert_eq!(
+            aggregator.receive_batch(&batch_from(&node, 9, 1)),
+            Response::Gap { expected_base: 8 }
+        );
+        let next = aggregator.receive_batch(&batch_from(&node, 8, 2));
+        assert!(matches!(
+            next,
+            Response::Ack {
+                high_water: Some(9),
+                stored: 2,
+                duplicates: 0,
+                ..
+            }
+        ));
+        let stored: Vec<u64> = aggregator
+            .read_from(Cursor(2))
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(stored, vec![2, 3, 5, 6, 8, 9]);
+    }
+
+    #[test]
+    fn restore_rejects_gaps_contradicting_stored_records() {
+        let node = node_ring(10);
+        // Stored {2,3}; every gap set below contradicts it or itself.
+        let cases: Vec<(Vec<(u64, u64)>, RestoreError)> = vec![
+            // Gap extending past a stored seq it claims.
+            (vec![(3, 5)], RestoreError::StoredInGap { seq: 3 }),
+            (vec![(0, 2)], RestoreError::StoredInGap { seq: 2 }),
+            (vec![(1, 9)], RestoreError::StoredInGap { seq: 2 }),
+            // Overlapping and out-of-order gaps.
+            (
+                vec![(5, 7), (7, 9)],
+                RestoreError::GapsNotOrdered {
+                    previous: (5, 7),
+                    gap: (7, 9),
+                },
+            ),
+            (
+                vec![(5, 5), (4, 4)],
+                RestoreError::GapsNotOrdered {
+                    previous: (5, 5),
+                    gap: (4, 4),
+                },
+            ),
+            // Malformed ranges.
+            (vec![(5, 4)], RestoreError::InvalidRange { from: 5, to: 4 }),
+            (
+                vec![(5, u64::MAX)],
+                RestoreError::InvalidRange {
+                    from: 5,
+                    to: u64::MAX,
+                },
+            ),
+        ];
+        for (gaps, expected) in cases {
+            let ring = persisted_ring(&node, &[(2, 2)]);
+            assert_eq!(
+                Aggregator::restore(ring, gaps).unwrap_err(),
+                expected,
+                "gaps must be refused"
+            );
+        }
+        // Adjacent gaps merge into the canonical reported form, and
+        // a retention hole below the oldest stored seq (seq 4 here,
+        // claimed by no gap) is not a contradiction.
+        let ring = persisted_ring(&node, &[(5, 2)]);
+        let aggregator = Aggregator::restore(ring, vec![(0, 1), (2, 2)]).unwrap();
+        assert_eq!(aggregator.permanent_gaps(), &[(0, 2)]);
+        assert_eq!(aggregator.high_water(), Some(6));
+        // Empty ring and no gaps restore to a fresh aggregator;
+        // gaps alone restore to their last end.
+        let fresh = Aggregator::restore(Ring::new("web-0", "app", BIG), Vec::new()).unwrap();
+        assert_eq!(fresh.high_water(), None);
+        let dropped_only =
+            Aggregator::restore(Ring::new("web-0", "app", BIG), vec![(0, 3)]).unwrap();
+        assert_eq!(dropped_only.high_water(), Some(3));
     }
 
     #[test]
