@@ -37,7 +37,7 @@ header before the payload:
 | Field | Size | Notes |
 |---|---|---|
 | version | u8 | `1`. Unknown versions are malformed, never guessed. |
-| stream | u8 | `0` stdout, `1` stderr. |
+| stream | u8 | `0` stdout, `1` stderr, `2` merged (capture could not tell them apart). A reader predating `2` rejects it as a malformed body, so mixed-version readers skip merged records (gap visible as missing seqs) rather than misattributing them to stdout. |
 | seq | u64 LE | Per-(Pod, container) sequence, from 0, +1 per record. |
 | ts_ms | u64 LE | Capture time, ms since Unix epoch, supplied by the writer's shell. |
 | pod | u16 LE len + UTF-8 | Pod name. |
@@ -65,7 +65,7 @@ Migration: agent segments written before this format have raw-payload
 bodies. A v1 reader must never be fed pre-v1 segments: the framing and
 CRC are identical (the pre-v1 CRC over the raw payload equals the v1
 CRC over the body), so a pre-v1 payload whose bytes happen to form a
-valid v1 header (version 1, stream 0/1, in-bounds lengths, UTF-8
+valid v1 header (version 1, stream 0/1/2, in-bounds lengths, UTF-8
 names) parses as a v1 record with garbage identity instead of being
 skipped as malformed. Text output makes that unlikely, not
 impossible, so malformed-skip is not a migration guard. The guard is

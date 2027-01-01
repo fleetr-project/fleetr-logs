@@ -25,10 +25,23 @@ const VERSION: u8 = 1;
 const BODY_FIXED: usize = 22;
 const FRAME_HEADER: usize = 8;
 
+/// Which output stream a record was captured from.
+///
+/// Wire bytes: `0` stdout, `1` stderr, `2` merged. `Merged` is for
+/// capture paths that cannot tell stdout from stderr apart (the
+/// runtime drain merges them); it records that honestly instead of
+/// misattributing the output to stdout. A reader built before
+/// `Merged` existed rejects byte `2` in `from_byte`, so `parse_body`
+/// fails and [`decode`] skips the record as
+/// [`SkipReason::MalformedBody`] and resumes at the next record:
+/// mixed-version readers skip merged records rather than
+/// misattributing them, and the missing sequence numbers keep the
+/// gap visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
     Stdout,
     Stderr,
+    Merged,
 }
 
 impl Stream {
@@ -36,12 +49,14 @@ impl Stream {
         match self {
             Stream::Stdout => 0,
             Stream::Stderr => 1,
+            Stream::Merged => 2,
         }
     }
     fn from_byte(b: u8) -> Option<Stream> {
         match b {
             0 => Some(Stream::Stdout),
             1 => Some(Stream::Stderr),
+            2 => Some(Stream::Merged),
             _ => None,
         }
     }
@@ -280,6 +295,71 @@ mod tests {
         assert_eq!(decoded.records, records);
         assert!(decoded.skipped.is_empty());
         assert_eq!(decoded.tail_bytes, 0);
+    }
+
+    /// Rewrite the stream byte of an encoded frame and repair its CRC,
+    /// as a writer with a different `Stream` vocabulary would emit it.
+    fn with_stream_byte(mut frame: Vec<u8>, stream_byte: u8) -> Vec<u8> {
+        frame[FRAME_HEADER + 1] = stream_byte;
+        let crc = crc32(&frame[FRAME_HEADER..]);
+        frame[4..8].copy_from_slice(&crc.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn every_stream_variant_round_trips_with_its_wire_byte() {
+        // Pin the wire bytes: renumbering any variant would silently
+        // reinterpret every stored segment.
+        for (stream, wire_byte) in [
+            (Stream::Stdout, 0u8),
+            (Stream::Stderr, 1),
+            (Stream::Merged, 2),
+        ] {
+            let mut record = rec(0, b"line\n");
+            record.stream = stream;
+            let frame = encode(&record).unwrap();
+            assert_eq!(frame[FRAME_HEADER + 1], wire_byte, "{stream:?}");
+            let decoded = decode(&frame);
+            assert_eq!(decoded.records, vec![record]);
+            assert!(decoded.skipped.is_empty());
+            assert_eq!(decoded.tail_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn pre_existing_stream_bytes_still_decode_as_before() {
+        // Frames as written before `Merged` existed: stream byte 0 is
+        // stdout and 1 is stderr, unchanged by the new variant.
+        for (wire_byte, stream) in [(0u8, Stream::Stdout), (1, Stream::Stderr)] {
+            let frame = with_stream_byte(encode(&rec(0, b"old\n")).unwrap(), wire_byte);
+            let decoded = decode(&frame);
+            assert_eq!(decoded.records.len(), 1);
+            assert_eq!(decoded.records[0].stream, stream);
+            assert!(decoded.skipped.is_empty());
+        }
+    }
+
+    #[test]
+    fn unknown_stream_byte_is_skipped_as_malformed_not_misattributed() {
+        // This is also what a pre-`Merged` reader does with byte 2:
+        // `from_byte` rejects it, so the record is skipped as
+        // malformed and decoding resumes at the next record instead
+        // of guessing stdout.
+        let mut bytes = with_stream_byte(encode(&rec(0, b"future\n")).unwrap(), 3);
+        let first_len = bytes.len();
+        bytes.extend_from_slice(&encode(&rec(1, b"after")).unwrap());
+        let decoded = decode(&bytes);
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.records[0].seq, 1);
+        assert_eq!(
+            decoded.skipped,
+            vec![Skipped {
+                pos: 0,
+                reason: SkipReason::MalformedBody
+            }]
+        );
+        assert_eq!(decoded.tail_bytes, 0);
+        assert!(first_len > 0);
     }
 
     #[test]
