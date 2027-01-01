@@ -124,6 +124,18 @@ match streams that node is assigned, checked by the aggregator).
 - The aggregator replies with the new high-water mark; only then does
   the agent advance `acked_seq`. Disconnect at any point resumes from
   `acked_seq + 1`; duplicates are harmless by the rule above.
+- Aggregator restart recovery: the shell persists, per stream, the
+  segment files and the permanent-gap ranges
+  (`Aggregator::permanent_gaps`). The ring alone cannot distinguish
+  a permanent gap from a sequence that has not arrived yet, so the
+  gap ranges are not derivable from the segments and must be stored
+  alongside them (and updated whenever an ack first reports a new
+  gap, before that ack is sent). On restart the shell reloads the
+  segments into a `Ring` and calls `Aggregator::restore`, which
+  derives the high-water mark (newest stored sequence or last gap
+  end, whichever is higher) and refuses contradictory state — a gap
+  claiming a stored sequence, or overlapping/out-of-order gaps — as
+  a typed error instead of resuming from it.
 - Backpressure: if the aggregator is down, the agent keeps writing
   its node ring and shipping falls behind. When node retention drops
   un-acked records, those logs are lost — drop-oldest, stated
